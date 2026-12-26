@@ -29,7 +29,7 @@ func Test_builderImpl_SetMaxIdleConnections(t *testing.T) {
 			args: args{
 				maxConnections: 10,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    0,
 				RequestTimeout:     0,
 				MaxIdleConnections: 10,
@@ -92,7 +92,6 @@ func TestNewBuilder(t *testing.T) {
 			want: &builderImpl{
 				header:  NewHeaders(),
 				Timeout: newTimeouts(),
-				State:   make(chan string, 100),
 			},
 		},
 	}
@@ -164,9 +163,9 @@ func Test_builderImpl_SetRequestTimeout(t *testing.T) {
 			args: args{
 				timeout: 10 * time.Second,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    0,
-				RequestTimeout:     20 * time.Second,
+				RequestTimeout:     10 * time.Second,
 				MaxIdleConnections: 10,
 				DisableTimeouts:    false,
 			},
@@ -208,8 +207,8 @@ func Test_builderImpl_SetResponseTimeout(t *testing.T) {
 			args: args{
 				timeout: 10 * time.Second,
 			},
-			want: timeoutImpl{
-				ResponseTimeout:    20 * time.Second,
+			want: &timeoutImpl{
+				ResponseTimeout:    10 * time.Second,
 				RequestTimeout:     0,
 				MaxIdleConnections: 10,
 				DisableTimeouts:    false,

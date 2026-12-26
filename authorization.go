@@ -1,19 +1,26 @@
 package go_requests
 
+import "encoding/base64"
+
+// Authorization creates the value for the Authorization header:
+//
+//	auth := NewAuthorization().Basic("user", "password")
+//	builder.Headers().Set("Authorization", auth.String())
 type Authorization interface {
-	//	Basic sets the authorization to basic
+	// Bearer sets the authorization to bearer
 	Bearer(token string) Authorization
 
 	// Basic sets the authorization to basic
 	Basic(username, password string) Authorization
 
-	// String returns the string representation of the authorization
+	// String returns the value for the Authorization header. For basic it is encoded with base64. It has the password in
+	// it, so don't log it.
 	String() string
 
 	// Type returns the type of the authorization
 	Type() AuthorizationType
 
-	// Value returns the value of the authorization
+	// Value returns the token. For basic it returns "username:password"
 	Value() string
 
 	// IsBasic returns true if the authorization is basic
@@ -59,8 +66,14 @@ func (a *authorizationImpl) Basic(username, password string) Authorization {
 	return a
 }
 
-// String returns the string representation of the authorization
+// String returns the value for the Authorization header. It is empty if the authorization is empty
 func (a *authorizationImpl) String() string {
+	if a.IsEmpty() {
+		return ""
+	}
+	if a.IsBasic() {
+		return string(AuthorizationTypeBasic) + " " + base64.StdEncoding.EncodeToString([]byte(a.value))
+	}
 	return string(a.authorizationType) + " " + a.value
 }
 
