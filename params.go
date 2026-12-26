@@ -1,6 +1,14 @@
 package go_requests
 
-// QueryParams is the interface for query params. It is used to add, set, get, delete and clone query params.
+import (
+	"net/url"
+	"sync"
+)
+
+// QueryParams holds the query parameters for the next request. After that request they are gone.
+//
+// You can use it from many goroutines, but they all share the same parameters. If you send requests with different
+// parameters at the same time, use a Session and WithParam.
 type QueryParams interface {
 	// Add adds the key, value pair to the query params.
 	// If the key already exists, the value will be appended to the existing values.
@@ -10,91 +18,112 @@ type QueryParams interface {
 	Set(key, value string) QueryParams
 	// Get gets the first value associated with the given key.
 	// If there are no values associated with the key, Get returns "".
-	// To access multiple values, use the map directly.
 	Get(key string) string
 	// Del deletes the values associated with key.
 	Del(key string) QueryParams
-	// Values returns the values map.
+	// Values returns a copy with the first value of every key.
 	Values() map[string]string
 	// Clone returns a copy of the QueryParams.
 	Clone() QueryParams
-	// Reset resets the QueryParams to the initial state.
+	// Reset removes all query params.
 	Reset() QueryParams
-	// Len returns the number of query params.
+	// Len returns the number of keys.
 	Len() int
 }
 
-// implementation of QueryParams
+// queryParams is the implementation of QueryParams.
 type queryParams struct {
-	values map[string]string
-	// contains filtered or unexported fields=
+	mu     sync.Mutex
+	values url.Values
 }
 
-// Add adds the key, value pair to the query params.
-func (q queryParams) Add(key, value string) QueryParams {
-	// add the key, value pair to the query params.
-	// If the key already exists, the value will be appended to the existing values. if not, create a new one
-	q.values[key] = value
+// Add adds a value to the key. Old values stay.
+func (q *queryParams) Add(key, value string) QueryParams {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.values.Add(key, value)
 	return q
 }
 
-// Set sets the key, value pair to the query params.
-func (q queryParams) Set(key, value string) QueryParams {
-	// Set sets the key, value pair to the query params.
-	// If the key already exists, the value will be replaced with the new value.
-	q.values[key] = value
+// Set sets the value of the key. Old values are gone.
+func (q *queryParams) Set(key, value string) QueryParams {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.values.Set(key, value)
 	return q
 }
 
-// Get gets the first value associated with the given key.
-func (q queryParams) Get(key string) string {
-	// Get gets the first value associated with the given key.
-	// If there are no values associated with the key, Get returns "".
-	// To access multiple values, use the map directly.
-	if len(q.values[key]) > 0 {
-		return q.values[key]
+// Get returns the first value of the key, or "" if there is none.
+func (q *queryParams) Get(key string) string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.values.Get(key)
+}
+
+// Del removes the key and all its values.
+func (q *queryParams) Del(key string) QueryParams {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.values.Del(key)
+	return q
+}
+
+// Values returns a copy with the first value of every key.
+func (q *queryParams) Values() map[string]string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	first := make(map[string]string, len(q.values))
+	for key := range q.values {
+		first[key] = q.values.Get(key)
 	}
-	return ""
+	return first
 }
 
-// Del deletes the values associated with key.
-func (q queryParams) Del(key string) QueryParams {
-	// Del deletes the values associated with key.
-	delete(q.values, key)
+// Clone returns a copy.
+func (q *queryParams) Clone() QueryParams {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return &queryParams{values: cloneValues(q.values)}
+}
+
+// Reset removes all query params.
+func (q *queryParams) Reset() QueryParams {
+	q.take()
 	return q
 }
 
-// Values returns the values map.
-func (q queryParams) Values() map[string]string {
-	return q.values
-}
-
-// Clone returns a copy of the QueryParams.
-func (q queryParams) Clone() QueryParams {
-	//clone the queryParams
-	clone := NewQueryParams()
-	for key, values := range q.values {
-		for _, value := range values {
-			clone.Add(key, string(value))
-		}
-	}
-	return clone
-}
-
-// Reset resets the QueryParams to the initial state.
-func (q queryParams) Reset() QueryParams {
-	q.values = make(map[string]string)
-	return q
-}
-
-// Len returns the number of query params.
-func (q queryParams) Len() int {
+// Len returns the number of keys.
+func (q *queryParams) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	return len(q.values)
+}
+
+// take returns the encoded params and removes them. It does both in one step, so two requests can't send the same params.
+func (q *queryParams) take() string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.values) == 0 {
+		return ""
+	}
+	encoded := q.values.Encode()
+	q.values = make(url.Values)
+	return encoded
 }
 
 // NewQueryParams returns a new QueryParams. It is used to add, set, get, delete and clone query params.
 func NewQueryParams() QueryParams {
-	return &queryParams{
-		values: make(map[string]string),
+	return newQueryParams()
+}
+
+func newQueryParams() *queryParams {
+	return &queryParams{values: make(url.Values)}
+}
+
+func cloneValues(values url.Values) url.Values {
+	clone := make(url.Values, len(values))
+	for key, all := range values {
+		clone[key] = append([]string(nil), all...)
 	}
+	return clone
 }

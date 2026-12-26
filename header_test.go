@@ -3,6 +3,7 @@ package go_requests
 import (
 	"net/http"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -1091,4 +1092,63 @@ func Test_headerImpl_Values(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_headerImpl_NamesAreCaseInsensitive(t *testing.T) {
+	h := NewHeaders().Set("content-type", "text/plain").SetContentType("application/json")
+
+	if h.Len() != 1 {
+		t.Fatalf("one header is stored %d times: %v", h.Len(), h.Values())
+	}
+	for _, key := range []string{"content-type", "Content-Type", "CONTENT-TYPE"} {
+		if got := h.Get(key); got != "application/json" {
+			t.Errorf("Get(%q) = %q, want the last value set", key, got)
+		}
+	}
+	if h.Del("CONTENT-type"); h.Len() != 0 {
+		t.Errorf("Del() missed the header: %v", h.Values())
+	}
+}
+
+func Test_headerImpl_String(t *testing.T) {
+	h := NewHeaders().SetContentType("application/json").SetAccept("text/plain").Set("X-Id", "1")
+
+	if got, want := h.String(), "Accept: text/plain\nContent-Type: application/json\nX-Id: 1"; got != want {
+		t.Errorf("String() = %q, want %q", got, want)
+	}
+}
+
+func Test_headerImpl_SetUserAgentEmptyRestoresDefault(t *testing.T) {
+	h := NewHeaders()
+	h.SetUserAgent("mine")
+	h.SetUserAgent("")
+
+	if h.Len() != 0 {
+		t.Errorf("an empty user agent is still stored: %v", h.Values())
+	}
+}
+
+func Test_headerImpl_ValuesIsACopy(t *testing.T) {
+	h := NewHeaders().Set("X-Id", "1")
+	h.Values()["X-Id"] = "2"
+
+	if got := h.Get("X-Id"); got != "1" {
+		t.Errorf("writing to Values() changed the header to %q", got)
+	}
+}
+
+func Test_headerImpl_ConcurrentUse(t *testing.T) {
+	h := NewHeaders()
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.SetAccept("a").Set("X-Id", "1").Del("X-Id")
+			_ = h.GetAll()
+			_ = h.GetAllHttpHeaders()
+			_ = h.Clone().String()
+		}()
+	}
+	wg.Wait()
 }

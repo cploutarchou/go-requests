@@ -99,8 +99,17 @@ func Test_authorizationImpl_String(t *testing.T) {
 	}{
 		{
 			name:   "test1",
-			fields: fields{authorizationType: AuthorizationTypeBasic, value: "test"},
-			want:   "Basic test",
+			fields: fields{authorizationType: AuthorizationTypeBasic, value: "user:pass"},
+			want:   "Basic dXNlcjpwYXNz",
+		},
+		{
+			name:   "test2",
+			fields: fields{authorizationType: AuthorizationTypeBearer, value: "token"},
+			want:   "Bearer token",
+		},
+		{
+			name: "test3",
+			want: "",
 		},
 	}
 	for _, tt := range tests {

@@ -171,7 +171,7 @@ func Test_timeoutImpl_Disable(t *testing.T) {
 			args: args{
 				disable: false,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    5 * time.Second,
 				RequestTimeout:     5 * time.Second,
 				MaxIdleConnections: 10,
@@ -189,7 +189,7 @@ func Test_timeoutImpl_Disable(t *testing.T) {
 			args: args{
 				disable: true,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    5 * time.Second,
 				RequestTimeout:     5 * time.Second,
 				MaxIdleConnections: 10,
@@ -239,7 +239,7 @@ func Test_timeoutImpl_SetRequestTimeout(t *testing.T) {
 			args: args{
 				timeout: 10 * time.Second,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    5 * time.Second,
 				RequestTimeout:     10 * time.Second,
 				MaxIdleConnections: 10,
@@ -257,7 +257,7 @@ func Test_timeoutImpl_SetRequestTimeout(t *testing.T) {
 			args: args{
 				timeout: 0,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    5 * time.Second,
 				RequestTimeout:     0,
 				MaxIdleConnections: 10,
@@ -307,7 +307,7 @@ func Test_timeoutImpl_SetResponseTimeout(t *testing.T) {
 			args: args{
 				timeout: 10 * time.Second,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    10 * time.Second,
 				RequestTimeout:     5 * time.Second,
 				MaxIdleConnections: 10,
@@ -358,7 +358,7 @@ func Test_timeoutImpl_SetMaxIdleConnections(t *testing.T) {
 			args: args{
 				maxConnections: 20,
 			},
-			want: timeoutImpl{
+			want: &timeoutImpl{
 				ResponseTimeout:    5 * time.Second,
 				RequestTimeout:     5 * time.Second,
 				MaxIdleConnections: 20,

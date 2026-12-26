@@ -1,14 +1,19 @@
 package go_requests
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
-
-var baseURL = "https://go-requests.wiremockapi.cloud"
 
 func Test_goHTTPClient_Get(t *testing.T) {
 	type args struct {
@@ -273,7 +278,7 @@ func Test_goHTTPClient_Head(t *testing.T) {
 				Timeout: newTimeouts(),
 			},
 			args: args{
-				url:     "https://api.github.com",
+				url:     baseURL,
 				headers: nil,
 				body:    nil,
 			},
@@ -290,18 +295,263 @@ func Test_goHTTPClient_Head(t *testing.T) {
 				builder := NewBuilder()
 				client := builder.Build()
 				res, err := client.Head(tt.args.url, tt.args.body, tt.fields.Headers.GetAll())
-				got := &Response{
-					statusCode: res.StatusCode(),
-					status:     res.Status(),
-				}
 				if (err != nil) != tt.wantErr {
 					t.Errorf("goHTTPClient.Head() error = %v, wantErr %v", err, tt.wantErr)
 					return
 				}
+				got := &Response{
+					statusCode: res.StatusCode(),
+					status:     res.Status(),
+				}
 				if !reflect.DeepEqual(got, tt.want) {
-					t.Errorf("goHTTPClient.Head() = %v, want %v", got, tt.want)
+					t.Errorf("goHTTPClient.Head() = %q, want %q", got.Status(), tt.want.Status())
 				}
 			},
 		)
+	}
+}
+
+func TestClient_BuilderTimeouts(t *testing.T) {
+	server := newStalledServer(t)
+	tests := map[string]func(Builder){
+		"request timeout":  func(b Builder) { b.SetRequestTimeout(30 * time.Millisecond) },
+		"response timeout": func(b Builder) { b.SetResponseTimeout(30 * time.Millisecond) },
+		"chained": func(b Builder) {
+			b.SetMaxIdleConnections(1).SetRequestTimeout(0).SetResponseTimeout(30 * time.Millisecond)
+		},
+		"set after Build": func(b Builder) {
+			b.Build()
+			b.SetRequestTimeout(30 * time.Millisecond)
+		},
+	}
+	for name, configure := range tests {
+		t.Run(name, func(t *testing.T) {
+			builder := NewBuilder()
+			configure(builder)
+			start := time.Now()
+			_, err := builder.Build().Get(server.URL)
+			if !isTimeout(err) {
+				t.Errorf("error = %v, want a timeout", err)
+			}
+			if elapsed := time.Since(start); elapsed > 3*time.Second {
+				t.Errorf("gave up after %v, want about 30ms", elapsed)
+			}
+		})
+	}
+}
+
+func TestClient_DisableTimeouts(t *testing.T) {
+	server := newServer(t, func(http.ResponseWriter, *http.Request) { time.Sleep(150 * time.Millisecond) })
+	builder := NewBuilder()
+	builder.SetRequestTimeout(30 * time.Millisecond)
+	client := builder.Build()
+
+	if _, err := client.Get(server.URL); !isTimeout(err) {
+		t.Fatalf("error = %v, want a timeout", err)
+	}
+	client.DisableTimeouts()
+	for i := 0; i < 2; i++ {
+		if _, err := client.Get(server.URL); err != nil {
+			t.Errorf("request %d without timeouts failed: %v", i+1, err)
+		}
+	}
+	client.EnableTimeouts()
+	if _, err := client.Get(server.URL); !isTimeout(err) {
+		t.Errorf("error = %v, want a timeout again", err)
+	}
+}
+
+func TestClient_NegativeTimeout(t *testing.T) {
+	server := newServer(t, echo)
+	builder := NewBuilder()
+	builder.SetRequestTimeout(-1).SetResponseTimeout(-1)
+
+	if _, err := builder.Build().Get(server.URL); err != nil {
+		t.Errorf("a negative timeout failed the request: %v", err)
+	}
+}
+
+func TestClient_QueryParamsAreSentOnce(t *testing.T) {
+	server := newServer(t, echo)
+	client := NewBuilder().Build()
+	client.QueryParams().Set("token", "secret").Add("tag", "a").Add("tag", "b")
+
+	res, err := client.Get(server.URL)
+	if got, want := decodeEcho(t, res, err).Query, "tag=a&tag=b&token=secret"; got != want {
+		t.Errorf("query = %q, want %q", got, want)
+	}
+	res, err = client.Post(server.URL, nil)
+	if got := decodeEcho(t, res, err).Query; got != "" {
+		t.Errorf("the next request still has %q", got)
+	}
+}
+
+func TestClient_KeepsQueryFromURL(t *testing.T) {
+	server := newServer(t, echo)
+	client := NewBuilder().Build()
+	client.QueryParams().Set("a", "1")
+
+	res, err := client.Get(server.URL + "/?z=%2F&sig=a+b;c")
+	if got, want := decodeEcho(t, res, err).Query, "z=%2F&sig=a+b;c&a=1"; got != want {
+		t.Errorf("query = %q, want %q", got, want)
+	}
+}
+
+func TestClient_Headers(t *testing.T) {
+	server := newServer(t, echo)
+	builder := NewBuilder()
+	builder.Headers().SetAccept("application/json").Set("X-Default", "1").Set("Host", "api.example.com")
+	client := builder.Build()
+
+	res, err := client.Get(server.URL,
+		http.Header{"X-Many": {"a", "b"}, "accept": {"text/plain"}},
+		http.Header{"X-Second": {"2"}},
+	)
+	got := decodeEcho(t, res, err)
+	if many := got.Headers["X-Many"]; !reflect.DeepEqual(many, []string{"a", "b"}) {
+		t.Errorf("X-Many = %q, want both values", many)
+	}
+	if accept := got.Headers["Accept"]; !reflect.DeepEqual(accept, []string{"text/plain"}) {
+		t.Errorf("Accept = %q, want the header of this request", accept)
+	}
+	if got.Headers.Get("X-Second") != "2" {
+		t.Error("the second header argument was not sent")
+	}
+	if got.Headers.Get("X-Default") != "1" {
+		t.Error("the default header was not sent")
+	}
+	if got.Host != "api.example.com" {
+		t.Errorf("Host = %q, want the Host header to be used", got.Host)
+	}
+	if client.Headers().Get("Accept") != "application/json" {
+		t.Error("the headers of one call changed the defaults of the client")
+	}
+}
+
+func TestClient_Body(t *testing.T) {
+	server := newServer(t, echo)
+	client := NewBuilder().Build()
+	calls := map[string]func(string, []byte, ...http.Header) (*Response, error){
+		http.MethodPost: client.Post, http.MethodPut: client.Put, http.MethodPatch: client.Patch, http.MethodDelete: client.Delete,
+	}
+	for method, call := range calls {
+		res, err := call(server.URL, []byte("payload"))
+		if got := decodeEcho(t, res, err); got.Method != method || got.Body != "payload" {
+			t.Errorf("%s arrived as %s with body %q", method, got.Method, got.Body)
+		}
+	}
+}
+
+func TestClient_InvalidURL(t *testing.T) {
+	client := NewBuilder().Build()
+	client.QueryParams().Set("a", "1") // this was a panic before
+
+	_, err := client.Get("http://user:hunter2@[::1/?token=secret")
+	if err == nil || !strings.Contains(err.Error(), "missing ']' in host") {
+		t.Errorf("error = %v, want the reason", err)
+	}
+	assertNoSecrets(t, err, "hunter2", "secret")
+
+	_, err = client.Get("http://user:hunter2/x@example.com/")
+	if err == nil || !strings.Contains(err.Error(), "invalid port") {
+		t.Errorf("error = %v, want the reason", err)
+	}
+	assertNoSecrets(t, err, "hunter2")
+}
+
+func TestClient_ConcurrentUse(t *testing.T) {
+	server := newServer(t, echo)
+	builder := NewBuilder()
+	client := builder.Build()
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client.Headers().Set("X-Id", "1")
+			client.QueryParams().Set("a", "1")
+			if _, err := client.Get(server.URL, http.Header{"X-Call": {"1"}}); err != nil {
+				t.Errorf("request failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// The server says that the body has 1 TiB. We must not reserve so much memory.
+func TestClient_WrongContentLength(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = http.ReadRequest(bufio.NewReader(conn))
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 1099511627776\r\n\r\nshort")
+		_ = conn.Close()
+	}()
+
+	_, err = NewBuilder().Build().Get("http://" + listener.Addr().String())
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("error = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestClient_NotModified(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "5000")
+		w.Header().Set("ETag", `"1"`)
+		w.WriteHeader(http.StatusNotModified)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	builder := NewBuilder()
+	builder.SetHTTPClient(&http.Client{Transport: newTransport(poolConfig{}, trust(server))})
+	client := builder.Build()
+	session := NewSession(WithTLSConfig(trust(server)))
+	for name, send := range map[string]func() (*Response, error){
+		"client":  func() (*Response, error) { return client.Get(server.URL) },
+		"session": func() (*Response, error) { return session.Get(ctx, server.URL) },
+	} {
+		res, err := send()
+		if err != nil || res.StatusCode() != http.StatusNotModified || res.Header().Get("ETag") != `"1"` {
+			t.Errorf("%s: got %v, %v, want the 304", name, res, err)
+		}
+	}
+}
+
+func TestClient_EscapesQuery(t *testing.T) {
+	server := newServer(t, echo)
+	client := NewBuilder().Build()
+	client.QueryParams().Set("page", "2")
+	res, err := client.Get(server.URL + "/search?q=hello world&n=café&keep=%2F+a;b[1]|")
+	want := "q=hello%20world&n=caf%C3%A9&keep=%2F+a;b[1]%7C&page=2"
+	if got := decodeEcho(t, res, err).Query; got != want {
+		t.Errorf("query = %q, want %q", got, want)
+	}
+	res, err = Get(ctx, server.URL+"/search?q=hello world")
+	if got := decodeEcho(t, res, err).Query; got != "q=hello%20world" {
+		t.Errorf("query = %q", got)
+	}
+}
+
+func TestHostHeader(t *testing.T) {
+	server := newServer(t, echo)
+	for host, valid := range map[string]bool{
+		"api.example.com:8080": true, "[::1]:80": true, "https://api.example.com": false, "a|b": false, `a"b`: false, "a b": false,
+	} {
+		res, err := Get(ctx, server.URL, WithHeader("Host", host))
+		if valid {
+			if got := decodeEcho(t, res, err).Host; got != host {
+				t.Errorf("sent the host %q, want %q", got, host)
+			}
+		} else if err == nil {
+			t.Errorf("%q was accepted", host)
+		}
 	}
 }

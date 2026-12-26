@@ -1,9 +1,8 @@
 package go_requests
 
 import (
-	"net"
+	"context"
 	"net/http"
-	"sync"
 )
 
 type Method string
@@ -12,24 +11,23 @@ type Method string
 // it is used to make http requests
 type goHTTPClient struct {
 	builder     *builderImpl
-	client      *http.Client
-	clientOnce  sync.Once
-	queryParams QueryParams
-}
-
-func (c *goHTTPClient) QueryParams() QueryParams {
-	if c.queryParams == nil {
-		c.queryParams = NewQueryParams()
-	}
-	return c.queryParams
+	queryParams *queryParams
 }
 
 // Client is an interface for http client
+//
+// You can use a Client from many goroutines. Clients with the same settings share their connections.
 type Client interface {
+	// QueryParams returns the query parameters for the next request.
 	QueryParams() QueryParams
+	// DisableTimeouts turns the timeouts off. They stay off until you call EnableTimeouts.
 	DisableTimeouts()
+	// EnableTimeouts turns the timeouts on again.
 	EnableTimeouts()
+	// Headers returns the headers for all requests.
 	Headers() Headers
+
+	// The headers you pass here are only for this request. They replace client headers with the same name.
 
 	Get(url string, headers ...http.Header) (*Response, error)
 	Post(url string, body []byte, headers ...http.Header) (*Response, error)
@@ -39,98 +37,103 @@ type Client interface {
 	Head(url string, body []byte, headers ...http.Header) (*Response, error)
 }
 
+// QueryParams returns the query parameters for the next request.
+func (c *goHTTPClient) QueryParams() QueryParams {
+	return c.queryParams
+}
+
 func (c *goHTTPClient) Get(url string, headers ...http.Header) (*Response, error) {
-	response, err := c.do(http.MethodGet, url, getHeader(headers...), nil)
-	// restore timeout state to default in case it was disabled
-	if c.builder.Timeout.GetRequestTimeout() == 0 {
-		c.builder.Timeout = c.builder.Timeout.Enable()
-	}
-	if err != nil {
-		return nil, err
-	}
-	return response, nil
+	return c.do(http.MethodGet, url, nil, headers)
 }
 
 func (c *goHTTPClient) Post(url string, body []byte, headers ...http.Header) (*Response, error) {
-	response, err := c.do(http.MethodPost, url, getHeader(headers...), body)
-	if err != nil {
-		return nil, err
-	}
-	return response, nil
+	return c.do(http.MethodPost, url, body, headers)
 }
 
 func (c *goHTTPClient) Put(url string, body []byte, headers ...http.Header) (*Response, error) {
-	response, err := c.do(http.MethodPut, url, getHeader(headers...), body)
-	if err != nil {
-		return nil, err
-	}
-
-	return response, nil
+	return c.do(http.MethodPut, url, body, headers)
 }
 
 func (c *goHTTPClient) Delete(url string, body []byte, headers ...http.Header) (*Response, error) {
-	response, err := c.do(http.MethodDelete, url, getHeader(headers...), body)
-	if err != nil {
-		return nil, err
-	}
-	return response, nil
+	return c.do(http.MethodDelete, url, body, headers)
 }
 
 func (c *goHTTPClient) Patch(url string, body []byte, headers ...http.Header) (*Response, error) {
-	response, err := c.do(http.MethodPatch, url, getHeader(headers...), body)
-	if err != nil {
-		return nil, err
-	}
-	return response, nil
+	return c.do(http.MethodPatch, url, body, headers)
 }
 
 func (c *goHTTPClient) Head(url string, body []byte, headers ...http.Header) (*Response, error) {
-	response, err := c.do(http.MethodHead, url, getHeader(headers...), body)
-	if err != nil {
-		return nil, err
-	}
-	return response, nil
+	return c.do(http.MethodHead, url, body, headers)
 }
 
-// DisableTimeouts disables the timeouts for the client requests
+// DisableTimeouts disables the timeouts for the client requests. They stay off until you call EnableTimeouts.
 // Example:
 //
 //	client.DisableTimeouts()
-//	response, err := client.Get("https://www.google.com", nil, nil)
+//	response, err := client.Get("https://www.google.com")
 //	if err != nil {
 //		log.Fatal(err)
 //	}
 func (c *goHTTPClient) DisableTimeouts() {
-	c.builder.Timeout = c.builder.Timeout.Disable()
+	c.builder.Timeout.Disable()
 }
 
+// EnableTimeouts turns the timeouts on again.
 func (c *goHTTPClient) EnableTimeouts() {
-	c.builder.Timeout = c.builder.Timeout.Enable()
+	c.builder.Timeout.Enable()
 }
 
-// getClient returns the *http.client if exists or creates a new one and returns it.
+// getClient returns the http.Client for the next request.
 func (c *goHTTPClient) getClient() *http.Client {
-	c.clientOnce.Do(func() {
-		if c.builder.cstClient != nil {
-			c.client = c.builder.cstClient
-			return
-		}
-		c.client = &http.Client{
-			Timeout: c.builder.Timeout.GetRequestTimeout(),
-			Transport: &http.Transport{
-				MaxIdleConnsPerHost:   c.builder.Timeout.GetMaxIdleConnections(),
-				ResponseHeaderTimeout: c.builder.Timeout.GetResponseTimeout(),
-				DialContext: (&net.Dialer{
-					Timeout: c.builder.Timeout.GetRequestTimeout(),
-				}).DialContext,
-			},
-		}
-	})
-	return c.client
-
+	if custom := c.builder.cstClient; custom != nil {
+		client := *custom // this is not our client, so we change a copy
+		client.CheckRedirect = keepCredentials(custom.CheckRedirect, true)
+		return &client
+	}
+	timeout := c.builder.Timeout.GetRequestTimeout()
+	return &http.Client{
+		Timeout:       nonNegative(timeout),
+		CheckRedirect: keepCredentials(nil, true),
+		Transport: sharedTransport(poolConfig{
+			connectTimeout:  timeout,
+			responseTimeout: c.builder.Timeout.GetResponseTimeout(),
+			maxIdlePerHost:  c.builder.Timeout.GetMaxIdleConnections(),
+		}),
+	}
 }
 
-// Headers sets the headers for the client
+// Headers returns the headers for all requests.
 func (c *goHTTPClient) Headers() Headers {
 	return c.builder.Headers()
+}
+
+// do is the main method to make the request
+// It returns the response and an error if something goes wrong
+// It is private because it is only used by the public methods
+func (c *goHTTPClient) do(method Method, url string, body []byte, headers []http.Header) (*Response, error) {
+	request := call{
+		client: c.getClient(),
+		method: string(method),
+		url:    url,
+		query:  c.queryParams.take(),
+		header: c.getHeaders(headers),
+	}
+	if body != nil {
+		request.body = bytesSource(body)
+	}
+	return request.do(context.Background())
+}
+
+// getHeaders returns the Headers of the client and the Headers of this request. If a header is in both, we use the value
+// from the request.
+func (c *goHTTPClient) getHeaders(headers []http.Header) http.Header {
+	res := c.builder.header.GetAllHttpHeaders()
+	for _, header := range headers {
+		for key, values := range header {
+			if len(values) > 0 {
+				res[http.CanonicalHeaderKey(key)] = append([]string(nil), values...)
+			}
+		}
+	}
+	return res
 }

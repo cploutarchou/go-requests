@@ -1,6 +1,7 @@
 package go_requests
 
 import (
+	"sync"
 	"time"
 )
 
@@ -19,9 +20,10 @@ const (
 //	ResponseTimeout: the Timeout for the response
 //	MaxIdleConnections: the maximum number of idle connections
 type timeoutImpl struct {
-	// RequestTimeout is the Timeout for the request
-	ResponseTimeout time.Duration
+	mu sync.Mutex
 	// ResponseTimeout is the Timeout for the response
+	ResponseTimeout time.Duration
+	// RequestTimeout is the Timeout for the request
 	RequestTimeout time.Duration
 	// MaxIdleConnections is the maximum number of idle connections
 	MaxIdleConnections int
@@ -44,157 +46,120 @@ func newTimeouts() *timeoutImpl {
 }
 
 // Timeout is an interface that holds the configuration for the http client.
+//
+// You can chain the setters. A change works from the next request on. You can use it from many goroutines.
 type Timeout interface {
-	// SetRequestTimeout sets the request Timeout
-	// if the value is 0, the request will not Timeout.
+	// SetRequestTimeout sets the timeout for the whole request, with redirects and reading the body.
+	// If the value is 0 or negative, the request has no timeout. The response timeout still works.
+	// default value is 5 seconds
 	//	Example:
 	//		client.SetRequestTimeout(10 * time.Second)
 	//		client.SetRequestTimeout(0)
 	SetRequestTimeout(time.Duration) Timeout
-	// SetResponseTimeout sets the response Timeout
-	// if the value is 0, the response will not Timeout.
+	// SetResponseTimeout sets how long we wait for the response headers.
+	// If the value is 0 or negative, there is no limit for this wait.
+	// default value is 5 seconds
 	//	Example:
 	//		client.SetResponseTimeout(10 * time.Second)
 	//		client.SetResponseTimeout(0)
 	SetResponseTimeout(time.Duration) Timeout
-	// SetMaxIdleConnections sets the maximum number of idle connections
-	// if the value is 0, the maximum number of idle connections will be set to 10
-	//	Example:
-	//		client.SetMaxIdleConnections(10)
-	//		client.SetMaxIdleConnections(0)
-	SetMaxIdleConnections(int) Timeout
-	// GetMaxIdleConnections returns the maximum number of idle connections
-	// if the value is not set, it returns the default value.
+	// SetMaxIdleConnections sets how many open connections we keep for each host.
+	// If the value is 0, we use the default. If it is negative, there is no limit.
+	// If you send many requests to one host at the same time, use a bigger number. Then we don't have to open new
+	// connections all the time.
 	// default value is 10
+	//	Example:
+	//		client.SetMaxIdleConnections(100)
+	SetMaxIdleConnections(int) Timeout
+	// GetMaxIdleConnections returns the maximum number of idle connections per host.
 	//	Example:
 	//		client.GetMaxIdleConnections()
 	GetMaxIdleConnections() int
-	// GetRequestTimeout returns the request Timeout
-	// if the request Timeout is not set, it returns the default request Timeout.
+	// GetRequestTimeout returns the request Timeout. It is 0 if the timeouts are disabled.
 	//	Example:
 	//		client.GetRequestTimeout()
 	GetRequestTimeout() time.Duration
-	// GetResponseTimeout returns the response Timeout
-	// if the request Timeout is not set, it returns the default response Timeout
+	// GetResponseTimeout returns the response Timeout. It is 0 if the timeouts are disabled.
 	//	Example:
 	//		client.GetResponseTimeout()
 	GetResponseTimeout() time.Duration
-	// Disable disables the Timeout
+	// Disable turns both timeouts off. Your values are not lost.
 	//	Example:
 	//		client.Disable()
 	Disable() Timeout
-	// Enable enables the Timeout
+	// Enable turns both timeouts on again.
 	//	Example:
 	//		client.Enable()
 	Enable() Timeout
 }
 
-// GetRequestTimeout returns the request Timeout
-// if the request Timeout is not set, it returns the default request Timeout.
-func (c timeoutImpl) GetRequestTimeout() time.Duration {
-	if c.RequestTimeout != defaultRequestTimeout {
-		return c.RequestTimeout
-	}
+// GetRequestTimeout returns the request Timeout. It is 0 if the timeouts are disabled.
+func (c *timeoutImpl) GetRequestTimeout() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.DisableTimeouts {
 		return 0
 	}
-	return defaultRequestTimeout
+	return c.RequestTimeout
 }
 
-// GetResponseTimeout returns the response Timeout
-// if the request Timeout is not set, it returns the default response Timeout
-func (c timeoutImpl) GetResponseTimeout() time.Duration {
-	if c.ResponseTimeout != defaultResponseTimeout {
-		return c.ResponseTimeout
-	}
+// GetResponseTimeout returns the response Timeout. It is 0 if the timeouts are disabled.
+func (c *timeoutImpl) GetResponseTimeout() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.DisableTimeouts {
 		return 0
 	}
-	return defaultResponseTimeout
+	return c.ResponseTimeout
 }
 
-// GetMaxIdleConnections
-//
-// Returns the maximum number of idle connections
-// if the value is not set, it returns the default value.
-//
-// default value is 10
-func (c timeoutImpl) GetMaxIdleConnections() int {
-	if c.MaxIdleConnections != defaultMaxIdleConnectionsPerHost {
-		return c.MaxIdleConnections
+// GetMaxIdleConnections returns the maximum number of idle connections per host.
+func (c *timeoutImpl) GetMaxIdleConnections() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.MaxIdleConnections == 0 {
+		return defaultMaxIdleConnectionsPerHost
 	}
-	return defaultMaxIdleConnectionsPerHost
+	return c.MaxIdleConnections
 }
 
-// Disable disables the timeouts for the client
-// if the value is true, the timeouts will be disabled
-// and the client will not time out.
-//
-//	Example:
-//		client.DisableTimeouts(true)
-func (c timeoutImpl) Disable() Timeout {
+// Disable turns both timeouts off.
+func (c *timeoutImpl) Disable() Timeout {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.DisableTimeouts = true
 	return c
 }
 
-// Enable enables the timeouts for the client.
-// if the value is false, the timeouts will be enabled
-// and the client will time out.
-// if the value is not set, the timeouts will be enabled
-// and the client will time out.
-//
-//	Example:
-//		client.DisableTimeouts(false)
-func (c timeoutImpl) Enable() Timeout {
+// Enable turns both timeouts on again.
+func (c *timeoutImpl) Enable() Timeout {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.DisableTimeouts = false
 	return c
 }
 
-// SetRequestTimeout sets the request Timeout
-//
-//	If the value is 0, the request will not Timeout.
-//	If the value is negative, the request will time out immediately.
-//	If the value is positive, the request will time out after the specified duration.
-//	If the value is not set, the request will time out after 5 seconds.
-//	If the value is not set and the DisableTimeouts is set to true, the request will not Timeout.
-//
-//	Example:
-//		client.SetRequestTimeout(10 * time.Second)
-func (c timeoutImpl) SetRequestTimeout(timeout time.Duration) Timeout {
+// SetRequestTimeout sets the timeout for the whole request. 0 or a negative value means no timeout.
+func (c *timeoutImpl) SetRequestTimeout(timeout time.Duration) Timeout {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.RequestTimeout = timeout
 	return c
 }
 
-// SetResponseTimeout sets the response Timeout.
-//
-//	If the value is 0, the response will not Timeout.
-//	If the value is negative, the response will time out immediately.
-//	If the value is positive, the response will time out after the specified duration.
-//	If the value is not set, the response will time out after 5 seconds.
-//	If the value is not set and the DisableTimeouts is set to true, the response will not Timeout.
-//
-//		Example:
-//			client.SetResponseTimeout(10 * time.Second)
-//			client.SetResponseTimeout(0)
-//			client.SetResponseTimeout(-1)
-//			client.SetResponseTimeout(10 * time.Second)
-func (c timeoutImpl) SetResponseTimeout(timeout time.Duration) Timeout {
+// SetResponseTimeout sets how long we wait for the response headers. 0 or a negative value means no limit.
+func (c *timeoutImpl) SetResponseTimeout(timeout time.Duration) Timeout {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.ResponseTimeout = timeout
 	return c
 }
 
-// SetMaxIdleConnections sets the maximum number of idle connections.
-//
-//	If the value is not set, the default value is 10.
-//	If the value is 0, the maximum number of idle connections is unlimited.
-//	If the value is negative, the maximum number of idle connections is unlimited.
-//	If the value is positive, the maximum number of idle connections is the specified value.
-//
-//	Example:
-//		client.SetMaxIdleConnections(10)
-//		client.SetMaxIdleConnections(0)
-//		client.SetMaxIdleConnections(-1)
-func (c timeoutImpl) SetMaxIdleConnections(maxConnections int) Timeout {
+// SetMaxIdleConnections sets how many open connections we keep for each host. 0 means the default, a negative value
+// means no limit.
+func (c *timeoutImpl) SetMaxIdleConnections(maxConnections int) Timeout {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.MaxIdleConnections = maxConnections
 	return c
 }
